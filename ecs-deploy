@@ -9,6 +9,7 @@ SERVICE=false
 COMMAND=false
 WAIT=false
 EXEC=false
+PREPARE=false
 IMAGE="latest"
 TASK_DEFINITION=false
 TASK_CPU=""
@@ -518,6 +519,9 @@ do
     -w | --wait)
     WAIT=true
     ;;
+    -p | --prepare)
+    PREPARE=true
+    ;;
     -e | --exec)
     EXEC=true
     ;;
@@ -559,6 +563,22 @@ if [[ $SERVICE != false && "$COMMAND" != false && $EXEC != false ]]; then
   printf "Executing command '%s' in ECS...\n" "$COMMAND"
   execCommand
   printf "Everything done for exec command %s. Have a nice day! \n" "$COMMAND"
+elif [[ $PREPARE != false ]]; then
+  # Only register the new task definition revisions (incl. the derived Fargate
+  # one, if --task-cpu and --task-memory are given), so that subsequent
+  # parallel invocations for tasks/services of the same family don't race each
+  # other registering (and deregistering) revisions.
+  getCurrentTaskDefinition
+  printf "Current task definition ARN: %s\n" $TASK_DEFINITION_ARN
+
+  updateTaskDefinition
+  printf "New task definition ARN: %s\n" $TASK_DEFINITION_ARN
+
+  if [[ -n "$TASK_CPU" && -n "$TASK_MEMORY" ]]; then
+    updateTaskDefinitionFargate
+    printf "New Fargate task definition ARN: %s\n" $TASK_DEFINITION_FARGATE_ARN
+  fi
+  echo "Everything prepared. Have a nice day!"
 else
   getCurrentTaskDefinition
   printf "Current task definition ARN: %s\n" $TASK_DEFINITION_ARN

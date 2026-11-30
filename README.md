@@ -15,7 +15,9 @@ updating services) and `exec_commands` (for executing commands in the old
 containers before deployment) properties.
 
 **Note on Concurrency:** All `services` and `tasks` are deployed and run
-concurrently to speed up the deployment process.
+concurrently to speed up the deployment process. To avoid races between them,
+the new revision of `task_definition` (and its derived Fargate task definition)
+is registered once upfront, before any `exec_commands` are executed.
 
 Each entry in `services` will change the service with the same name, changing
 the image in the task definition and update the service with the new definition.
@@ -32,7 +34,11 @@ deployment.
 If `exec_commands` are set it's also required to provide an `exec_service` where
 they will be executed. This can be used to specify commands that need to run
 sequentially and complete successfully before any `services` are deployed or
-`tasks` or `predeploy_tasks` are started.
+`tasks` or `predeploy_tasks` are started. The commands are executed via
+`docker exec` in a running container of the `exec_service` (after waiting for
+the service to be stable), i.e. the image's `ENTRYPOINT` is _not_ run. If your
+entrypoint e.g. injects secrets into the environment, call it explicitly as
+part of the command.
 
 All one-off tasks (`tasks` and `predeploy_tasks`) are run on AWS Fargate.
 When using them, you must also specify `task_cpu` and `task_memory`. The plugin

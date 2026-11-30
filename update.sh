@@ -63,6 +63,20 @@ exec_commands=($PLUGIN_EXEC_COMMANDS)
 predeploy_tasks=($PLUGIN_PREDEPLOY_TASKS)
 tasks=($PLUGIN_TASKS)
 
+# Register the new task definition revisions for the one-off tasks once
+# upfront, instead of letting the tasks and services (which partially share the
+# same task definition family) race each other when running in parallel.
+if [[ ${#predeploy_tasks[@]} -gt 0 || ${#tasks[@]} -gt 0 ]]; then
+  ecs-deploy $DEBUG --prepare \
+             -r ${PLUGIN_REGION} \
+             -c ${PLUGIN_CLUSTER} \
+             -i ${PLUGIN_IMAGE:-latest} \
+             -t ${PLUGIN_TIMEOUT:-300} \
+             -d ${PLUGIN_TASK_DEFINITION} \
+             --task-cpu ${PLUGIN_TASK_CPU} \
+             --task-memory ${PLUGIN_TASK_MEMORY}
+fi
+
 # Run commands
 for command in "${!exec_commands[@]}"; do
   ecs-deploy $DEBUG --exec \
