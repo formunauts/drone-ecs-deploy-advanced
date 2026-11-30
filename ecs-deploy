@@ -138,7 +138,9 @@ function updateTaskDefinition() {
 
   if [[ $NEW_DEF != false ]]; then
     registerTaskDefinition "$NEW_DEF" TASK_DEFINITION_ARN
-    TASK_DEFINITION=$NEW_DEF
+    # Keep the same shape as in `getCurrentTaskDefinition` ({"taskDefinition": {...}}),
+    # `taskDefinitionFargateJson` relies on the wrapping object.
+    TASK_DEFINITION=$($ECS_CLI describe-task-definition $DEBUG --task-def "$TASK_DEFINITION_ARN")
   fi
 
   echo "Done updating task definition..."
