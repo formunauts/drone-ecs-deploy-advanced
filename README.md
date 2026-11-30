@@ -15,7 +15,9 @@ updating services) and `exec_commands` (for executing commands in the old
 containers before deployment) properties.
 
 **Note on Concurrency:** All `services` and `tasks` are deployed and run
-concurrently to speed up the deployment process.
+concurrently to speed up the deployment process. To avoid races between them,
+the new revision of `task_definition` (and its derived Fargate task definition)
+is registered once upfront, before any `exec_commands` are executed.
 
 Each entry in `services` will change the service with the same name, changing
 the image in the task definition and update the service with the new definition.
@@ -32,7 +34,11 @@ deployment.
 If `exec_commands` are set it's also required to provide an `exec_service` where
 they will be executed. This can be used to specify commands that need to run
 sequentially and complete successfully before any `services` are deployed or
-`tasks` or `predeploy_tasks` are started.
+`tasks` or `predeploy_tasks` are started. The commands are executed via
+`docker exec` in a running container of the `exec_service` (after waiting for
+the service to be stable), i.e. the image's `ENTRYPOINT` is _not_ run. If your
+entrypoint e.g. injects secrets into the environment, call it explicitly as
+part of the command.
 
 All one-off tasks (`tasks` and `predeploy_tasks`) are run on AWS Fargate.
 When using them, you must also specify `task_cpu` and `task_memory`. The plugin
@@ -96,7 +102,7 @@ jobs:
           aws-region: eu-central-1
 
       - name: Deploy to ECS
-        uses: formunauts/drone-ecs-deploy-advanced@v1.5.0
+        uses: formunauts/drone-ecs-deploy-advanced@v1.5.1
         with:
           role: ${{ secrets.AWS_IAM_ROLE_TO_ASSUME }}
           cluster: my-production-cluster
@@ -133,7 +139,7 @@ in `action.yml`:
 ...
 runs:
   using: "docker"
-  image: "docker://formunauts/drone-ecs-deploy-advanced:1.5.0"
+  image: "docker://formunauts/drone-ecs-deploy-advanced:1.5.1"
 ...
 ```
 
@@ -141,7 +147,7 @@ When that's done build a new docker image of `drone-ecs-deploy-advanced` and pus
 Docker hub, use the following commands:
 
 ```sh
-VERSION=1.5.0
+VERSION=1.5.1
 docker build -t "formunauts/drone-ecs-deploy-advanced:$VERSION" .
 docker push "formunauts/drone-ecs-deploy-advanced:$VERSION"
 ```

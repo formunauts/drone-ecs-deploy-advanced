@@ -9,6 +9,7 @@ SERVICE=false
 COMMAND=false
 WAIT=false
 EXEC=false
+PREPARE=false
 IMAGE="latest"
 TASK_DEFINITION=false
 TASK_CPU=""
@@ -138,7 +139,9 @@ function updateTaskDefinition() {
 
   if [[ $NEW_DEF != false ]]; then
     registerTaskDefinition "$NEW_DEF" TASK_DEFINITION_ARN
-    TASK_DEFINITION=$NEW_DEF
+    # Keep the same shape as in `getCurrentTaskDefinition` ({"taskDefinition": {...}}),
+    # `taskDefinitionFargateJson` relies on the wrapping object.
+    TASK_DEFINITION=$($ECS_CLI describe-task-definition $DEBUG --task-def "$TASK_DEFINITION_ARN")
   fi
 
   echo "Done updating task definition..."
@@ -225,15 +228,25 @@ waitForSSMCommand() {
 execCommand() {
   printf "Executing command '%s' in service %s of %s...\n" "$COMMAND" $SERVICE $CLUSTER
 
-  EXEC_SUCCESS=false
+  # Don't pick a container of a task that is about to be stopped (e.g. during a
+  # deployment that is still in progress).
+  echo "Waiting for service $SERVICE to be stable..."
+  $ECS_CLI wait services-stable $DEBUG --cluster "$CLUSTER" --services "$SERVICE"
 
   current_task_arns="$(
     $ECS_CLI list-tasks $DEBUG \
       --cluster "$CLUSTER" \
-      --family "$SERVICE" \
+      --service-name "$SERVICE" \
+      --desired-status RUNNING \
       --query 'taskArns' |
       jq -r '.[]'
   )"
+  if [[ -z "$current_task_arns" ]]; then
+    echo "No running tasks found for service $SERVICE!"
+    echo "Aborting!"
+    exit 1
+  fi
+
   container_instances="$(
     $ECS_CLI describe-tasks $DEBUG \
       --cluster "$CLUSTER" \
@@ -241,27 +254,36 @@ execCommand() {
       --query 'tasks[*].containerInstanceArn' |
       jq -r '.[]'
   )"
+
+  CONTAINER_FOUND=false
   for container in $container_instances; do
     EC2_INSTANCE_ID=$(
       $ECS_CLI describe-container-instances $DEBUG \
         --cluster "$CLUSTER" \
         --container-instances "$container" \
-        --region eu-central-1 \
         --query 'containerInstances[*].ec2InstanceId' |
         jq -r '.[]'
     )
     SSM_COMMAND_ID=$($SSM_CLI send-command $DEBUG \
                      --instance-ids "$EC2_INSTANCE_ID" \
                      --document-name 'AWS-RunShellScript' \
-                     --parameters '{"commands": ["sudo docker ps --filter name='"$SERVICE"'"]}' |
+                     --parameters '{"commands": ["sudo docker ps --quiet --filter name='"$SERVICE"'"]}' |
                      jq -r '.Command.CommandId')
     waitForSSMCommand
     if [ $COMMAND_EXIT_CODE -gt 0 ]; then
+      printf "Listing docker containers on EC2 instance %s failed (exit code %s), trying next instance:\n%s\n" \
+        "$EC2_INSTANCE_ID" "$COMMAND_EXIT_CODE" "$COMMAND_OUTPUT"
       continue
     fi
-    container_id=$(echo $COMMAND_OUTPUT | cut -d ' ' -f 9)
+    container_id=$(echo "$COMMAND_OUTPUT" | head -n 1 | tr -d '[:space:]')
+    if [[ -z "$container_id" ]]; then
+      printf "No docker container of service %s found on EC2 instance %s, trying next instance...\n" \
+        "$SERVICE" "$EC2_INSTANCE_ID"
+      continue
+    fi
 
-    printf "Executing in docker container %s of EC2 instance %s...\n" $container_id $EC2_INSTANCE_ID
+    CONTAINER_FOUND=true
+    printf "Executing in docker container %s of EC2 instance %s...\n" "$container_id" "$EC2_INSTANCE_ID"
 
     SSM_COMMAND_ID=$($SSM_CLI send-command $DEBUG \
                      --instance-ids "$EC2_INSTANCE_ID" \
@@ -269,21 +291,27 @@ execCommand() {
                      --parameters '{"commands": ["sudo docker exec '"$container_id"' '"$COMMAND"'"]}' |
                      jq -r '.Command.CommandId')
     waitForSSMCommand
-    if [ $COMMAND_EXIT_CODE -eq 0 ]; then
-      echo "----------------------------------------"
-      echo "$COMMAND_OUTPUT"
-      echo "----------------------------------------"
-      EXEC_SUCCESS=true
-      printf "Done executing command '%s'...\n" "$COMMAND"
-    fi
+    echo "----------------------------------------"
+    echo "$COMMAND_OUTPUT"
+    echo "----------------------------------------"
+    # Never run the command a second time in another container, it might not
+    # be idempotent.
     break
   done
 
-  if [[ "${EXEC_SUCCESS}" != "true" ]]; then
-    echo "No Docker container was found for executing the command!"
+  if [[ "${CONTAINER_FOUND}" != "true" ]]; then
+    echo "No docker container of service $SERVICE was found for executing the command!"
     echo "Aborting!"
     exit 1
   fi
+
+  if [ $COMMAND_EXIT_CODE -ne 0 ]; then
+    printf "Command '%s' failed with exit code %s!\n" "$COMMAND" "$COMMAND_EXIT_CODE"
+    echo "Aborting!"
+    exit 1
+  fi
+
+  printf "Done executing command '%s'...\n" "$COMMAND"
 }
 
 function getNetworkConfigurationFromASG() {
@@ -491,6 +519,9 @@ do
     -w | --wait)
     WAIT=true
     ;;
+    -p | --prepare)
+    PREPARE=true
+    ;;
     -e | --exec)
     EXEC=true
     ;;
@@ -512,6 +543,7 @@ do
     ;;
     -r|--region)
     ECS_CLI="$ECS_CLI --region $2"
+    SSM_CLI="$SSM_CLI --region $2"
     shift
     ;;
     --debug)
@@ -531,6 +563,22 @@ if [[ $SERVICE != false && "$COMMAND" != false && $EXEC != false ]]; then
   printf "Executing command '%s' in ECS...\n" "$COMMAND"
   execCommand
   printf "Everything done for exec command %s. Have a nice day! \n" "$COMMAND"
+elif [[ $PREPARE != false ]]; then
+  # Only register the new task definition revisions (incl. the derived Fargate
+  # one, if --task-cpu and --task-memory are given), so that subsequent
+  # parallel invocations for tasks/services of the same family don't race each
+  # other registering (and deregistering) revisions.
+  getCurrentTaskDefinition
+  printf "Current task definition ARN: %s\n" $TASK_DEFINITION_ARN
+
+  updateTaskDefinition
+  printf "New task definition ARN: %s\n" $TASK_DEFINITION_ARN
+
+  if [[ -n "$TASK_CPU" && -n "$TASK_MEMORY" ]]; then
+    updateTaskDefinitionFargate
+    printf "New Fargate task definition ARN: %s\n" $TASK_DEFINITION_FARGATE_ARN
+  fi
+  echo "Everything prepared. Have a nice day!"
 else
   getCurrentTaskDefinition
   printf "Current task definition ARN: %s\n" $TASK_DEFINITION_ARN
